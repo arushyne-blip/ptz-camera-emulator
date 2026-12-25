@@ -1,0 +1,18 @@
+Panasonic-style PTZ Camera Emulator
+Copyright (C) 2026 t.mizukami
+
+This program is free software: you can redistribute it and/or modify it
+under the terms of the GNU General Public License as published by the
+Free Software Foundation, either version 3 of the License, or (at your
+option) any later version. See LICENSE for the full text.
+
+Trademark / affiliation disclaimer:
+"Panasonic", "AW-UE80" and other model names are trademarks of their
+respective owners. This project is an independent, clean-room emulator
+written from publicly documented protocol behaviour. It is not affiliated
+with, endorsed by, or sponsored by Panasonic Connect Co., Ltd. or any
+other camera manufacturer. No proprietary code or documentation text is
+included. Command names are used solely for interoperability testing.
+
+No warranty. Do not use this emulator, or a real camera's stop command,
+as a safety device.
