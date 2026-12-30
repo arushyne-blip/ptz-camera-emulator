@@ -155,7 +155,9 @@ static Image g_images[MAX_IMAGES];
 static int g_nimages = 0;
 
 static int load_ppm(const char *path, Image *im) {
-    FILE *f=fopen(path,"rb"); if(!f) return -1;
+    FILE *f=fopen(path,"rb");
+    if(!f){ fprintf(stderr,"load_ppm %s: %s\n",path,strerror(errno));
+            return -1; }
     char magic[3]={0}; int maxv=0;
     if (fscanf(f,"%2s",magic)!=1 || strcmp(magic,"P6")) { fclose(f); return -1; }
     int vals[3], got=0;
@@ -169,7 +171,10 @@ static int load_ppm(const char *path, Image *im) {
     fgetc(f); /* single whitespace after maxval */
     size_t n=(size_t)im->w*im->h*3;
     im->rgb=(uint8_t*)malloc(n);
-    if (!im->rgb || fread(im->rgb,1,n,f)!=n){free(im->rgb);fclose(f);return -1;}
+    if (!im->rgb || fread(im->rgb,1,n,f)!=n){
+        fprintf(stderr,"load_ppm %s: %s\n",path,
+                im->rgb?"short read":"out of memory");
+        free(im->rgb); im->rgb=NULL; fclose(f); return -1; }
     fclose(f); return 0;
 }
 static int cmp_str(const void*a,const void*b){return strcmp(*(char*const*)a,*(char*const*)b);}
@@ -183,8 +188,11 @@ static void load_images(const char *dir) {
         fprintf(stderr,"testimages dir %s: not found\n",dir); return; }
     do {
         if(!(fd.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)
-           && nn<(int)(sizeof names/sizeof *names))
-            names[nn++]=strdup(fd.cFileName);
+           && nn<(int)(sizeof names/sizeof *names)){
+            names[nn]=strdup(fd.cFileName);
+            if(names[nn]) nn++;
+            else fprintf(stderr,"load_images: out of memory\n");
+        }
     } while(FindNextFileA(h,&fd));
     FindClose(h);
 #else
@@ -193,13 +201,19 @@ static void load_images(const char *dir) {
     struct dirent *e;
     while((e=readdir(d)) && nn<(int)(sizeof names/sizeof *names)) {
         size_t L=strlen(e->d_name);
-        if (L>4 && !strcmp(e->d_name+L-4,".ppm")) names[nn++]=strdup(e->d_name);
+        if (L>4 && !strcmp(e->d_name+L-4,".ppm")
+            && nn<(int)(sizeof names/sizeof *names)){
+            names[nn]=strdup(e->d_name);
+            if(names[nn]) nn++;
+            else fprintf(stderr,"load_images: out of memory\n");
+        }
     }
     closedir(d);
 #endif
     qsort(names,(size_t)nn,sizeof *names,cmp_str);
-    int processed=0;
-    for(int i=0;i<nn && g_nimages<MAX_IMAGES;i++){ processed=i+1;
+    /* Every names[] entry is freed exactly once at cleanup below,
+     * including entries past MAX_IMAGES and after a load failure. */
+    for(int i=0;i<nn && g_nimages<MAX_IMAGES;i++){
         char path[1024];
 #if defined(_WIN32)
         snprintf(path,sizeof path,"%s\\%s",dir,names[i]);
@@ -210,14 +224,15 @@ static void load_images(const char *dir) {
         snprintf(im->name,sizeof im->name,"%s",names[i]);
         char *dot=strrchr(im->name,'.'); if(dot)*dot=0;
         if(load_ppm(path,im)==0) g_nimages++;
-        free(names[i]);
     }
-    for(int i=processed;i<nn;i++) free(names[i]);
+    for(int i=0;i<nn;i++){ free(names[i]); names[i]=NULL; }
 }
 static void make_fallback_image(void){
     if(g_nimages) return;
     Image *im=&g_images[0]; strcpy(im->name,"builtin-grid");
     im->w=1280; im->h=720; im->rgb=(uint8_t*)malloc((size_t)im->w*(size_t)im->h*3);
+    if(!im->rgb){ fprintf(stderr,"make_fallback_image: out of memory\n");
+                  im->w=im->h=0; return; }
     for(int y=0;y<im->h;y++)for(int x=0;x<im->w;x++){
         uint8_t *p=im->rgb+((size_t)y*im->w+x)*3;
         int gx=x/80, gy=y/80;
@@ -259,6 +274,8 @@ typedef struct {
     double phys_off[2], phys_off_vel[2], droop_deg[2];
     double grav_torque_nm, disturb_torque_nm[2], current_a;
     double backlash_deg, friction, phys_t;
+    double phys_stiff;   /* Nm/deg override, 0 = per-model default */
+    double phys_damping; /* servo damping ratio zeta, default 0.55 */
     /* carrier depart/stop cycle */
     double carrier_speed_min, carrier_speed_max; /* km/h */
     double carrier_interval, carrier_interval_min, carrier_interval_max;
@@ -267,12 +284,21 @@ typedef struct {
     double carrier_next_in, carrier_long_accel;
     int carrier_moving, carrier_cycle; uint32_t rng_state;
 } Camera;
+/* Locking discipline for g_cam: every mutable field is read and
+ * written only while holding g_cam.lock (motion thread, command
+ * handlers, /state, /physics).  The exceptions are fields set once
+ * in main() before any thread starts and never changed afterwards --
+ * model (points into the const MODELS table), config, video_path,
+ * rtsp_*, ffmpeg_path, auth -- which may be read without the lock.
+ * save_presets() assumes the caller already holds the lock. */
 static Camera g_cam;
 
 static void save_presets(void){ /* caller holds lock */
     if(!g_cam.config) return;
     char tmp[1024]; snprintf(tmp,sizeof tmp,"%s.tmp",g_cam.config);
-    FILE *f=fopen(tmp,"w"); if(!f) return;
+    FILE *f=fopen(tmp,"w");
+    if(!f){ fprintf(stderr,"save_presets %s: %s\n",tmp,strerror(errno));
+            return; }
     fprintf(f,"{\"model\": \"%s\", \"presets\": {",g_cam.model->name);
     bool first=true;
     for(int i=0;i<100;i++) if(g_cam.presets[i].used){
@@ -282,16 +308,36 @@ static void save_presets(void){ /* caller holds lock */
                 first?"":", ",i,p->pan,p->tilt,p->zoom,p->focus,p->iris,p->image);
         first=false;
     }
-    fprintf(f,"}}\n"); fclose(f); ptz_rename(tmp,g_cam.config);
+    fprintf(f,"}}\n"); fclose(f);
+    if(ptz_rename(tmp,g_cam.config)!=0)
+        fprintf(stderr,"save_presets rename %s -> %s: %s\n",
+                tmp,g_cam.config,strerror(errno));
 }
 /* Minimal preset JSON reader: scans "N": { ... } blocks written by us
- * (and by the Python reference, minus image). */
+ * (and by the Python reference, minus image).
+ * Limits, by design (stdlib only, no JSON library): no string escapes
+ * or \u sequences, no nested objects/arrays inside a preset, keys must
+ * be plain numbers 0..99, values plain numbers, and the image name
+ * must not contain a quote.  Anything else is ignored, not repaired;
+ * hand-edited files should keep the shape save_presets() writes. */
 static void load_presets(void){
     if(!g_cam.config) return;
-    FILE *f=fopen(g_cam.config,"rb"); if(!f) return;
+    FILE *f=fopen(g_cam.config,"rb");
+    if(!f){ if(errno!=ENOENT) /* missing file = first run, not an error */
+                fprintf(stderr,"load_presets %s: %s\n",
+                        g_cam.config,strerror(errno));
+            return; }
     fseek(f,0,SEEK_END); long n=ftell(f); fseek(f,0,SEEK_SET);
-    if(n<=0||n>1<<20){fclose(f);return;}
-    char *buf=(char*)malloc((size_t)n+1); if(fread(buf,1,n,f)!=(size_t)n){free(buf);fclose(f);return;}
+    if(n<=0||n>1<<20){
+        if(n>1<<20) fprintf(stderr,"load_presets %s: file too large\n",
+                            g_cam.config);
+        fclose(f); return; }
+    char *buf=(char*)malloc((size_t)n+1);
+    if(!buf){ fprintf(stderr,"load_presets: out of memory\n");
+              fclose(f); return; }
+    if(fread(buf,1,(size_t)n,f)!=(size_t)n){
+        fprintf(stderr,"load_presets %s: short read\n",g_cam.config);
+        free(buf); fclose(f); return; }
     buf[n]=0; fclose(f);
     char *p=strstr(buf,"\"presets\""); if(!p){free(buf);return;}
     while((p=strchr(p,'"'))){
@@ -393,11 +439,14 @@ static void physics_update(Camera *c,double dt){
     c->grav_torque_nm=gravity_torque(c);
     c->disturb_torque_nm[1]=c->grav_torque_nm + m*r*(fwd+az*0.5)*mount_sign(c);
     c->disturb_torque_nm[0]=m*r*side + m*9.81*r*sin(c->mount_roll*M_PI/180.0);
-    double stiff=c->power? (c->model->drive?1.8:3.5) : 1.5; /* Nm per deg */
+    /* Nm per deg; --stiff overrides the per-model default. */
+    double stiff=c->phys_stiff>0? c->phys_stiff
+                 : (c->power? (c->model->drive?1.8:3.5) : 1.5);
     double vib=c->vibration*move_factor*sin(2*M_PI*13.0*c->phys_t);
     double target[2]={clampd(c->disturb_torque_nm[0]/stiff,-3,3)+vib*0.3,
                       clampd(-c->disturb_torque_nm[1]/stiff,-3,3)+vib};
-    double wn=c->model->drive?7.0:11.0, zeta=0.55;
+    double wn=c->model->drive?7.0:11.0;
+    double zeta=c->phys_damping>0? c->phys_damping : 0.55; /* --damping */
     for(int i=0;i<2;i++){
         double acc=(target[i]-c->phys_off[i])*wn*wn
                    -2*zeta*wn*c->phys_off_vel[i];
@@ -953,8 +1002,10 @@ static void serve_video(socket_t fd,const char *range_hdr){
     if(!c->video_path){const char*m="no video configured (--video)\n";
         send_resp(fd,404,"text/plain",m,strlen(m));return;}
     FILE *f=fopen(c->video_path,"rb");
-    if(!f){const char*m="video file not found\n";
-        send_resp(fd,404,"text/plain",m,strlen(m));return;}
+    if(!f){ fprintf(stderr,"serve_video %s: %s\n",
+                    c->video_path,strerror(errno));
+            const char*m="video file not found\n";
+            send_resp(fd,404,"text/plain",m,strlen(m)); return; }
     fseek(f,0,SEEK_END); long size=ftell(f);
     long start=0,end=size-1; int code=200;
     if(range_hdr){
@@ -1000,7 +1051,11 @@ static const char *find_ci(const char *hay, const char *needle){
     return NULL;
 }
 /* Read one HTTP request: headers plus Content-Length body, however
- * the packets arrive. Bounded size and receive timeout. */
+ * the packets arrive. Bounded size and receive timeout.  A body
+ * larger than the request buffer (and in any case over 1 MiB) is
+ * rejected with -1 instead of being silently truncated: CGI and
+ * /physics bodies are small, so a huge Content-Length is a bug or
+ * an attack, never a request worth half-processing. */
 static ssize_t read_request(socket_t fd, char *req, size_t cap){
 #if defined(_WIN32)
     DWORD tmo=2000;
@@ -1020,9 +1075,15 @@ static ssize_t read_request(socket_t fd, char *req, size_t cap){
         if(hdr_end){
             long body_len=0;
             const char *cl=find_ci(req,"Content-Length:");
-            if(cl && cl<hdr_end) body_len=strtol(cl+15,NULL,10);
-            if(body_len<0) body_len=0;
+            if(cl && cl<hdr_end){
+                char *end=NULL; errno=0;
+                body_len=strtol(cl+15,&end,10);
+                if(errno==ERANGE || end==cl+15 || body_len<0
+                   || body_len>(1L<<20)){
+                    req[0]=0; return -1; }
+            }
             size_t want=(size_t)(hdr_end-req)+(size_t)sep+(size_t)body_len;
+            if(want>=cap){ req[0]=0; return -1; }
             if(used>=want) break;
         }
     }
@@ -1038,6 +1099,9 @@ static void *conn_thread(void *arg){
     char *q=strchr(path,'?'); const char *query="";
     if(q){*q=0;query=q+1;}
     char cmd[512],out[8192];
+    /* g_cam.model is immutable after startup (see locking note at
+     * g_cam), so the family checks below need no lock; every mutable
+     * field further down is touched under g_cam.lock. */
     if(!strcmp(path,"/cgi-bin/aw_ptz")||!strcmp(path,"/cgi-bin/aw_cam")){
         if(g_cam.model->family!=0){
             send_resp(fd,404,"text/plain","ER2:not-aw-model",16);
@@ -1418,6 +1482,8 @@ int main(int argc,char **argv){
     g_cam.zoom=g_cam.focus=g_cam.iris=0.5;
     strcpy(g_cam.mount,"upright"); strcpy(g_cam.carrier,"static");
     g_cam.gravity_scale=1.0;
+    g_cam.phys_stiff=0;    /* 0 = per-model default */
+    g_cam.phys_damping=0.55;
     g_cam.carrier_speed_min=5; g_cam.carrier_speed_max=30;
     g_cam.carrier_interval=20; g_cam.carrier_move_prob=0.7;
     g_cam.carrier_accel_rate=1.2; g_cam.rng_state=1;
@@ -1445,6 +1511,16 @@ int main(int argc,char **argv){
         else if(!strcmp(argv[i],"--carrier-accel")&&i+1<argc)g_cam.sine_amp=atof(argv[++i]);
         else if(!strcmp(argv[i],"--carrier-freq")&&i+1<argc)g_cam.sine_freq=atof(argv[++i]);
         else if(!strcmp(argv[i],"--gravity-scale")&&i+1<argc)g_cam.gravity_scale=atof(argv[++i]);
+        else if(!strcmp(argv[i],"--stiff")&&i+1<argc){
+            g_cam.phys_stiff=atof(argv[++i]);
+            if(g_cam.phys_stiff<=0){
+                fprintf(stderr,"--stiff must be > 0 (Nm/deg)\n"); return 2; }
+        }
+        else if(!strcmp(argv[i],"--damping")&&i+1<argc){
+            g_cam.phys_damping=atof(argv[++i]);
+            if(g_cam.phys_damping<=0||g_cam.phys_damping>2.0){
+                fprintf(stderr,"--damping must be in (0, 2]\n"); return 2; }
+        }
         else if(!strcmp(argv[i],"--carrier-speed-min")&&i+1<argc)g_cam.carrier_speed_min=atof(argv[++i]);
         else if(!strcmp(argv[i],"--carrier-speed-max")&&i+1<argc)g_cam.carrier_speed_max=atof(argv[++i]);
         else if(!strcmp(argv[i],"--carrier-interval-sec")&&i+1<argc)g_cam.carrier_interval=atof(argv[++i]);
@@ -1466,6 +1542,7 @@ int main(int argc,char **argv){
                    "  [--mount-pitch DEG] [--mount-roll DEG]\n"
                    "  [--carrier static|vehicle|drone|ship] [--carrier-accel M_S2]\n"
                    "  [--carrier-freq HZ] [--gravity-scale S]\n"
+                   "  [--stiff NM_PER_DEG] [--damping ZETA]\n"
                    "  [--carrier-speed-min KMH] [--carrier-speed-max KMH]\n"
                    "  [--carrier-interval-sec S] [--carrier-interval-min S]\n"
                    "  [--carrier-interval-max S] [--carrier-move-prob 0..1]\n"

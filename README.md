@@ -71,7 +71,8 @@ serves a short MP4 you made with ffmpeg, as-is.
 
 Flags: `--host --port --model --config --images --video
 --preset-speed --accel --jerk --auth b64:<base64 user:pass>
---rtsp-publish --rtsp-source --ffmpeg --mount --carrier ...` (below)
+--rtsp-publish --rtsp-source --ffmpeg --mount --carrier
+--stiff --damping ...` (below)
 
 ## Models (`--model`, unknown name = error + list)
 
@@ -134,6 +135,10 @@ curl -X POST localhost:8080/physics -d '{"carrier_step":1}'  # decide now
   accelerating/braking at `--carrier-accel-rate` m/s2 (brake 1.5x).
   Acceleration and vibration disturb the head: droop/lag through a
   second-order servo response, recovery after stopping.
+- `--stiff NM_PER_DEG` overrides the servo stiffness used for
+  droop (default: per-model, 3.5 direct-drive / 1.8 gear / 1.5
+  power-off); `--damping ZETA` sets the servo damping ratio
+  (default 0.55, range (0, 2]).
 - Per-model mass/inertia/torque/COM estimates; gear models add
   friction and 0.12 deg backlash, direct-drive zero. Current draw
   is estimated from load. All of it is in `/state` under `physics`
